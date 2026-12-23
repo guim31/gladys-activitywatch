@@ -32,15 +32,22 @@ pushing.
 
 ```
 index.js                          SDK wiring only: handlers registered before connect()
-src/devices/index.js              registry of the device blueprints + dispatch helpers
-src/devices/<type>.js             one device type per file (buildDevice, onPoll, onSetValue...)
+src/app.js                        registers every handler on the hub (index.js and the tests share it)
+src/hub.js                        reads the servers on a timer, devices, states, scene events, actions
+src/devices.js                    one device per computer: features, names (4 languages), states
+src/aw/client.js                  REST client of one ActivityWatch server (/api/0), error kinds
+src/aw/http.js                    the one network function (node:http/https), injectable in tests
+src/aw/model.js                   pure functions: buckets → computers, presence, day periods, queries
 src/scenes.js                     scene action handlers (manifest `scene_actions`)
 src/widgets.js                    dashboard widget handlers (manifest `widgets`)
 src/config.js                     DEFAULT_CONFIG (mirrors the manifest defaults) + normalization
-src/weather.js                    example driver (Open-Meteo)
-gladys-assistant-integration.json manifest: name, config_schema, actions, image...
-docs/en.md, docs/fr.md            user documentation, re-hosted by Gladys (mandatory)
-test/                             node --test, against the SDK's fake Gladys (integration-sdk/testing)
+src/store.js                      /data/activitywatch-state.json (computers per server, last presence)
+src/texts.js                      texts produced by the container, en/fr/de/es
+gladys-assistant-integration.json manifest: name, config_schema, actions, triggers, widget...
+docs/{en,fr,de,es}.md             user documentation, re-hosted by Gladys (en and fr mandatory)
+test/                             node --test, against the SDK's fake Gladys and a fake ActivityWatch
+test/fixtures/activitywatch/      real answers of aw-server-rust 0.14.5 (Docker, 23/12/2026)
+scripts/live-check.mjs            check against a real (throwaway) server, outside npm test
 .github/scripts/release.mjs       release helpers (manifest bump, changelog), tested in test/
 ```
 
@@ -259,3 +266,33 @@ long, et sur un « Sie »/« Ihr… » de politesse en allemand. Le store exige 
 - Docs `en`, `fr`, `de`, `es` avec les mêmes sections.
 - Chauffe, ouverture, sécurité : ne rien rendre pilotable « comme un thermostat » ou par un assistant
   vocal quand une erreur serait dangereuse (leçon d'OctoPrint).
+
+## ActivityWatch (propre à cette intégration)
+
+- **API** : `GET /api/0/buckets/` (une entrée par watcher et par machine ; `type` `afkstatus` ou
+  `currentwindow`, `hostname`, et `metadata.end` = fin du dernier événement, mise à jour à chaque
+  heartbeat), `GET /api/0/buckets/<id>/events?limit=1`, `GET /api/0/settings/classes` (catégories
+  de l'interface web, `null` si jamais enregistrées, parfois doublement encodées en chaîne),
+  `POST /api/0/query/` (`{ timeperiods: ["début/fin"], query: [lignes] }`, une réponse par période).
+  `/api/0/info` reste public même avec une clé : ne pas s'en servir pour tester l'authentification.
+- **Écoute** : aw-server-rust n'écoute que sur `127.0.0.1` par défaut ; `address = "0.0.0.0"` dans
+  `config.toml` (Linux `~/.config/activitywatch/aw-server-rust/`, Windows
+  `%LOCALAPPDATA%\activitywatch\aw-server-rust\`). Le contrôle de l'en-tête `Host` (anti DNS
+  rebinding) n'est actif que sur une adresse de bouclage : rien à faire côté client.
+- **Clé facultative** (0.14+) : `[auth] api_key`, envoyée en `Authorization: Bearer`. 401 sinon.
+- **Requêtes** : `query_bucket` coupe les événements aux bornes de la période (vérifié : un
+  événement à cheval sur minuit ne compte que sa part du jour). `categorize` prend la liste
+  `[[nom], règle]` de l'interface web telle quelle (type `none` compris) ; `merge_events_by_keys` sur
+  `$category` regroupe par chemin, on additionne ensuite le chemin choisi et ses sous-chemins côté
+  conteneur. Un bucket absent répond 400 `BucketNotFound`.
+- **Présence** : le watcher AFK écrit toutes les 5 s et date « afk » de la dernière saisie (3 min par
+  défaut) ; des données de plus de 3 min = ordinateur éteint ou en veille, donc absent, jamais une
+  erreur. Un serveur qui ne répond plus après avoir répondu (ou connu de `/data`) = ordinateur
+  éteint ; un serveur jamais joint = erreur de configuration.
+- **Jour** : minuit dans le fuseau de Gladys (`TZ`), calculé par `midnightOf` (journées de 23 ou
+  25 h au changement d'heure), pas le « début de journée » de l'interface web (4 h).
+- Identité d'un appareil : `computer` / nom d'hôte des buckets, jamais l'adresse du serveur. La
+  fonctionnalité de catégorie porte la catégorie dans son identifiant (`category-work`).
+- Test réel : binaire `aw-server-rust` de la release GitHub (zip Linux) dans une image
+  `debian:bookworm-slim`, lancé avec `--host 0.0.0.0 --no-legacy-import` ; événements injectés par
+  `POST /api/0/buckets/<id>` puis `/heartbeat?pulsetime=…` et `/events`.

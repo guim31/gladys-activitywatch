@@ -1,45 +1,118 @@
 // -----------------------------------------------------------------------------
-// Integration configuration.
+// Integration configuration: defaults (they mirror the `default` values of the
+// manifest `config_schema`, see test/manifest.test.js) and normalization, so
+// the rest of the code never deals with strings, blanks or `undefined`.
 //
-// The configuration is filled in by the user in Gladys, from the `config_schema`
-// declared in `gladys-assistant-integration.json`. The SDK fetches it for you
-// (`gladys.getConfig()`) and notifies you of every change through
-// `gladys.onConfigUpdated()`.
-//
-// This module only provides defaults and normalizes the received object, so the
-// rest of the code never has to deal with `undefined`.
+// ActivityWatch usually runs one server per computer (port 5600): the `host`
+// field takes one address or several, separated by commas or spaces.
 // -----------------------------------------------------------------------------
 
-// Defaults: they MUST stay consistent with the `default` values declared in the
-// `config_schema` of the manifest.
+export const LANGUAGES = ['en', 'fr', 'de', 'es'];
+
+export const DEFAULT_PORT = 5600;
+// Refresh intervals offered in the configuration, in seconds.
+export const POLL_INTERVALS = ['10', '30', '60'];
+// More servers than this is a typo, not a home.
+export const MAX_SERVERS = 10;
+
 export const DEFAULT_CONFIG = {
-  latitude: 48.8566, // Paris
-  longitude: 2.3522,
-  unit: 'celsius', // 'celsius' | 'fahrenheit'
-  // Seconds between two reads of the polled sensors. Gladys polls at most once
-  // a minute: slower intervals are applied by skipping polls (see
-  // createPoller in src/devices/index.js).
-  poll_frequency: 300,
-  // Reserved key (NOT in config_schema): because the manifest declares both
-  // 'local' and 'cloud' in its `transports` field, Gladys shows a standard
-  // "Prefer the local connection" toggle and sends the user's choice here.
-  // Read-only for the integration; defaults to true.
-  GLADYS_PREFER_LOCAL: true,
+  host: '',
+  api_key: '',
+  category: '',
+  show_title: false,
+  poll_interval: '30',
+  language: 'fr',
 };
 
 /**
- * Merge the user config with the defaults.
- * @param {Record<string, unknown>} raw config returned by the SDK
+ * Parse one address typed by the user: a bare host or IP (`192.0.2.30`, the
+ * port defaults to 5600), `host:port`, or the URL copied from the browser
+ * (`http://192.0.2.30:5600/#/activity/...`). HTTP by default; a path prefix
+ * is kept (reverse proxy under `/aw`), the API path is dropped.
+ * @param {string} raw
+ * @returns {{ url: string, host: string }|null}
+ */
+export function parseServer(raw) {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) {
+    return null;
+  }
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(text);
+  let url;
+  try {
+    url = new URL(hasScheme ? text : `http://${text}`);
+  } catch {
+    return null;
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname) {
+    return null;
+  }
+  // Credentials in the address would end up in the logs.
+  if (url.username || url.password) {
+    return null;
+  }
+  // A bare address gets the ActivityWatch port; a URL with a scheme keeps its own.
+  if (!hasScheme && !url.port) {
+    url.port = String(DEFAULT_PORT);
+  }
+  const path = url.pathname.replace(/\/api(\/.*)?$/, '').replace(/\/+$/, '');
+  return { url: `${url.origin}${path}`, host: url.host };
+}
+
+/**
+ * Every server of the `host` field, without duplicates.
+ * @returns {{ servers: Array<{ url: string, host: string }>, invalid: string[] }}
+ */
+export function parseServers(raw) {
+  const servers = [];
+  const invalid = [];
+  const parts = typeof raw === 'string' ? raw.split(/[\s,;]+/).filter(Boolean) : [];
+  for (const part of parts) {
+    const server = parseServer(part);
+    if (!server) {
+      invalid.push(part);
+    } else if (!servers.some((known) => known.url === server.url)) {
+      servers.push(server);
+    }
+  }
+  return { servers: servers.slice(0, MAX_SERVERS), invalid };
+}
+
+/**
+ * The category typed by the user, as a path: "Work > Programming" →
+ * ["Work", "Programming"] (the way the ActivityWatch web UI shows it).
+ */
+export function parseCategory(raw) {
+  if (typeof raw !== 'string') {
+    return [];
+  }
+  return raw
+    .split(/\s*>\s*/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .slice(0, 10);
+}
+
+const bool = (value) => value === true || value === 'true';
+
+/**
+ * @param {Record<string, unknown>} raw the configuration returned by the SDK
  */
 export function normalizeConfig(raw = {}) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const typed = typeof source.host === 'string' ? source.host.trim() : '';
+  const { servers, invalid } = parseServers(typed);
+  const poll = String(source.poll_interval ?? '');
   return {
-    ...DEFAULT_CONFIG,
-    ...raw,
-    // Force the types: config may arrive as strings from a form.
-    latitude: Number(raw.latitude ?? DEFAULT_CONFIG.latitude),
-    longitude: Number(raw.longitude ?? DEFAULT_CONFIG.longitude),
-    poll_frequency: Number(raw.poll_frequency ?? DEFAULT_CONFIG.poll_frequency),
-    // The preference is a boolean; anything but an explicit false means true.
-    GLADYS_PREFER_LOCAL: raw.GLADYS_PREFER_LOCAL !== false,
+    servers,
+    invalid,
+    hostTyped: typed !== '',
+    // The key is kept as typed, minus the blanks a copy and paste adds around it.
+    apiKey: typeof source.api_key === 'string' ? source.api_key.trim() : '',
+    category: parseCategory(source.category),
+    showTitle: bool(source.show_title),
+    pollIntervalMs:
+      Number(POLL_INTERVALS.includes(poll) ? poll : DEFAULT_CONFIG.poll_interval) * 1000,
+    language: LANGUAGES.includes(source.language) ? source.language : DEFAULT_CONFIG.language,
   };
 }

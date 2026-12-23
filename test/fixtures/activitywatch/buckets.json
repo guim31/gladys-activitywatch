@@ -1,0 +1,58 @@
+{
+  "aw-watcher-window_desk-pc": {
+    "id": "aw-watcher-window_desk-pc",
+    "type": "currentwindow",
+    "client": "aw-watcher-window",
+    "hostname": "desk-pc",
+    "created": "2026-12-23T15:00:41.613524959Z",
+    "data": {},
+    "metadata": {
+      "start": "2026-12-23T07:30:00Z",
+      "end": "2026-12-23T15:59:59Z"
+    },
+    "events": null,
+    "last_updated": null
+  },
+  "aw-watcher-window_laptop": {
+    "id": "aw-watcher-window_laptop",
+    "type": "currentwindow",
+    "client": "aw-watcher-window",
+    "hostname": "laptop",
+    "created": "2026-12-23T15:00:41.635730868Z",
+    "data": {},
+    "metadata": {
+      "start": "2026-12-23T08:00:00Z",
+      "end": "2026-12-23T09:30:00Z"
+    },
+    "events": null,
+    "last_updated": null
+  },
+  "aw-watcher-afk_laptop": {
+    "id": "aw-watcher-afk_laptop",
+    "type": "afkstatus",
+    "client": "aw-watcher-afk",
+    "hostname": "laptop",
+    "created": "2026-12-23T15:00:41.625202089Z",
+    "data": {},
+    "metadata": {
+      "start": "2026-12-23T08:00:00Z",
+      "end": "2026-12-23T09:30:00Z"
+    },
+    "events": null,
+    "last_updated": null
+  },
+  "aw-watcher-afk_desk-pc": {
+    "id": "aw-watcher-afk_desk-pc",
+    "type": "afkstatus",
+    "client": "aw-watcher-afk",
+    "hostname": "desk-pc",
+    "created": "2026-12-23T15:00:41.594966683Z",
+    "data": {},
+    "metadata": {
+      "start": "2026-12-23T07:30:00Z",
+      "end": "2026-12-23T15:59:55Z"
+    },
+    "events": null,
+    "last_updated": null
+  }
+}

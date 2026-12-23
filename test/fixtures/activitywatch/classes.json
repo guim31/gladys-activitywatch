@@ -1,0 +1,34 @@
+[
+  {
+    "id": 0,
+    "name": ["Work"],
+    "rule": {
+      "regex": "GitHub|Google Docs|libreoffice",
+      "type": "regex"
+    }
+  },
+  {
+    "id": 1,
+    "name": ["Work", "Programming"],
+    "rule": {
+      "ignore_case": true,
+      "regex": "Visual Studio Code|ActivityWatch",
+      "type": "regex"
+    }
+  },
+  {
+    "id": 2,
+    "name": ["Media", "Video"],
+    "rule": {
+      "regex": "VLC|YouTube",
+      "type": "regex"
+    }
+  },
+  {
+    "id": 3,
+    "name": ["Uncategorized"],
+    "rule": {
+      "type": "none"
+    }
+  }
+]
