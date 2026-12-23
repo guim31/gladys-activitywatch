@@ -1,0 +1,27 @@
+[
+  {
+    "active": 6595,
+    "categories": [
+      {
+        "id": null,
+        "timestamp": "2026-12-23T07:30:00Z",
+        "duration": 4795,
+        "data": {
+          "$category": ["Work", "Programming"],
+          "app": "Code",
+          "title": "hub.js - gladys-activitywatch - Visual Studio Code"
+        }
+      },
+      {
+        "id": null,
+        "timestamp": "2026-12-23T08:30:00Z",
+        "duration": 1800,
+        "data": {
+          "$category": ["Work"],
+          "app": "firefox",
+          "title": "Pull requests · GitHub — Mozilla Firefox"
+        }
+      }
+    ]
+  }
+]

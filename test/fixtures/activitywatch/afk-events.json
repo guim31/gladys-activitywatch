@@ -1,0 +1,10 @@
+[
+  {
+    "id": 3,
+    "timestamp": "2026-12-23T15:40:00Z",
+    "duration": 1195,
+    "data": {
+      "status": "not-afk"
+    }
+  }
+]

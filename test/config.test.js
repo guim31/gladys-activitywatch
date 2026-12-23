@@ -1,33 +1,77 @@
+// -----------------------------------------------------------------------------
+// The configuration: the server addresses as users type them, the category,
+// the defaults.
+// -----------------------------------------------------------------------------
+
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeConfig, DEFAULT_CONFIG } from '../src/config.js';
+import { normalizeConfig, parseCategory, parseServer, parseServers } from '../src/config.js';
 
-test('normalizeConfig returns the defaults when called with no argument', () => {
-  assert.deepEqual(normalizeConfig(), DEFAULT_CONFIG);
+test('a server address, as typed or copied from the browser', () => {
+  assert.deepEqual(parseServer('192.0.2.30'), {
+    url: 'http://192.0.2.30:5600',
+    host: '192.0.2.30:5600',
+  });
+  assert.equal(parseServer('192.0.2.30:5601').url, 'http://192.0.2.30:5601');
+  assert.equal(parseServer('desk-pc.local').url, 'http://desk-pc.local:5600');
+  assert.equal(
+    parseServer('http://192.0.2.30:5600/#/activity/desk-pc').url,
+    'http://192.0.2.30:5600',
+  );
+  assert.equal(parseServer('http://192.0.2.30:5600/api/0/buckets/').url, 'http://192.0.2.30:5600');
+  assert.equal(parseServer('https://aw.example.org/aw/').url, 'https://aw.example.org/aw');
+  assert.equal(parseServer('[2001:db8::1]').url, 'http://[2001:db8::1]:5600');
+  assert.equal(parseServer('ftp://192.0.2.30'), null);
+  assert.equal(parseServer('http://user:pass@192.0.2.30'), null, 'no credentials in the address');
+  assert.equal(parseServer(''), null);
 });
 
-test('normalizeConfig keeps user values over the defaults', () => {
-  const config = normalizeConfig({ latitude: 45.5, longitude: -73.6, unit: 'fahrenheit' });
-  assert.equal(config.latitude, 45.5);
-  assert.equal(config.longitude, -73.6);
-  assert.equal(config.unit, 'fahrenheit');
+test('several servers, separated by commas, spaces or semicolons, without duplicates', () => {
+  const { servers, invalid } = parseServers('192.0.2.30, 192.0.2.31;http://192.0.2.30:5600 x:y:z');
+  assert.deepEqual(
+    servers.map((server) => server.url),
+    ['http://192.0.2.30:5600', 'http://192.0.2.31:5600'],
+  );
+  assert.deepEqual(invalid, ['x:y:z']);
 });
 
-test('normalizeConfig coerces numeric strings coming from a form', () => {
-  const config = normalizeConfig({ latitude: '48.8', longitude: '2.3', poll_frequency: '600' });
-  assert.equal(config.latitude, 48.8);
-  assert.equal(config.longitude, 2.3);
-  assert.equal(config.poll_frequency, 600);
-  assert.equal(typeof config.poll_frequency, 'number');
+test('the category is a path of the web UI', () => {
+  assert.deepEqual(parseCategory(' Work > Programming '), ['Work', 'Programming']);
+  assert.deepEqual(parseCategory('Work>'), ['Work']);
+  assert.deepEqual(parseCategory(''), []);
+  assert.deepEqual(parseCategory(undefined), []);
 });
 
-test('normalizeConfig falls back to the default for a missing numeric field', () => {
-  const config = normalizeConfig({ unit: 'celsius' });
-  assert.equal(config.poll_frequency, DEFAULT_CONFIG.poll_frequency);
+test('defaults and normalization', () => {
+  assert.deepEqual(normalizeConfig({}), {
+    servers: [],
+    invalid: [],
+    hostTyped: false,
+    apiKey: '',
+    category: [],
+    showTitle: false,
+    pollIntervalMs: 30_000,
+    language: 'fr',
+  });
+  const config = normalizeConfig({
+    host: '192.0.2.30',
+    api_key: ' key ',
+    show_title: 'true',
+    poll_interval: '10',
+    language: 'es',
+  });
+  assert.equal(config.apiKey, 'key');
+  assert.equal(config.showTitle, true);
+  assert.equal(config.pollIntervalMs, 10_000);
+  assert.equal(config.language, 'es');
+  assert.equal(normalizeConfig({ poll_interval: '5', language: 'it' }).pollIntervalMs, 30_000);
 });
 
-test('GLADYS_PREFER_LOCAL defaults to true and only an explicit false disables it', () => {
-  assert.equal(normalizeConfig().GLADYS_PREFER_LOCAL, true);
-  assert.equal(normalizeConfig({ GLADYS_PREFER_LOCAL: true }).GLADYS_PREFER_LOCAL, true);
-  assert.equal(normalizeConfig({ GLADYS_PREFER_LOCAL: false }).GLADYS_PREFER_LOCAL, false);
+test('host names and categories as external ids: lossless, or with a hash', async () => {
+  const { slug } = await import('../src/devices.js');
+  assert.equal(slug('desk-pc'), 'desk-pc');
+  assert.equal(slug('Desk-PC.local'), 'desk-pc.local', 'the case alone is not a loss');
+  assert.match(slug('Bureau de Zoé'), /^bureau-de-zo-[0-9a-f]{8}$/);
+  assert.notEqual(slug('Зоя'), slug('Иван'));
+  assert.match(slug('Зоя'), /^[0-9a-f]{8}$/);
 });

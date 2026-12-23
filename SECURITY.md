@@ -28,8 +28,18 @@ Gladys before reporting a problem.
 
 ## Scope
 
-In scope: the code of this repository and the Docker image it publishes.
+In scope: the code of this repository and the Docker image it publishes. The
+integration reads the ActivityWatch servers configured, on the local network,
+and never writes to them; it opens no port. The optional API key is stored in
+the Gladys configuration (never in `/data`, never in the logs) and sent only
+to those servers, in an `Authorization: Bearer` header. ActivityWatch serves
+plain HTTP: the key and the activity cross the local network unencrypted,
+which is why the documentation asks to open the port 5600 to the address of
+Gladys only. `/data/activitywatch-state.json` holds the host names of the
+computers of each server and the last presence seen on each (no application
+nor window title). The window titles reach Gladys only when the user turns the
+option on.
 
 Out of scope: Gladys Assistant itself (see its
 [security policy](https://github.com/GladysAssistant/Gladys/security/policy)),
-and the third-party services and devices the integration talks to.
+and ActivityWatch.

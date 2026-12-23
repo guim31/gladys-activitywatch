@@ -1,77 +1,104 @@
+// -----------------------------------------------------------------------------
+// The `computers` widget: valid content within the core budget (SDK
+// validateWidgetContent), in the four languages, every optional block hidden
+// by its setting, one computer or all, a message before the configuration.
+// -----------------------------------------------------------------------------
+
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { validateWidgetContent } from '@gladysassistant/integration-sdk';
-import { createFakeGladys } from '@gladysassistant/integration-sdk/testing';
-import { buildDiscoveredDevices } from '../src/devices/index.js';
-import { simulateLanSession } from '../src/devices/plug.js';
-import { DEMO_STATUS_WIDGET, WIDGETS, refreshWidgets } from '../src/widgets.js';
-import { normalizeConfig } from '../src/config.js';
+import { BASE_CONFIG, FakeActivityWatch, computerId, createWorld } from './helpers/world.js';
 
-const gladys = createFakeGladys();
-const config = normalizeConfig();
-const demoStatus = WIDGETS[DEMO_STATUS_WIDGET];
+async function content(w, options = {}) {
+  const ack = await w.fake.widgetGet('computers', { settings: {}, language: 'en', ...options });
+  assert.equal(ack.success, true, ack.error);
+  return ack.data.content;
+}
 
-// What the SDK passes to onWidgetGet, plus the config index.js adds.
-const getContent = (cfg = config) =>
-  demoStatus.get(gladys, { settings: {}, language: 'en', units: 'metric', config: cfg });
+function checkBudget(value) {
+  assert.deepEqual(validateWidgetContent(value), []);
+  const count = (types) => value.components.filter((c) => types.includes(c.type)).length;
+  assert.ok(value.components.length <= 8);
+  assert.ok(count(['text']) <= 2);
+  assert.ok(count(['value', 'gauge']) <= 6);
+}
 
-test('the demo_status content is rendered exactly as sent', async () => {
-  // [] = nothing the core would drop, truncate or trim to the content budget.
-  assert.deepEqual(validateWidgetContent(await getContent()), []);
-});
-
-test('the degraded plug connection content is valid too', async () => {
-  simulateLanSession(false);
-  try {
-    const content = await getContent();
-    assert.deepEqual(validateWidgetContent(content), []);
-    const status = content.components.find((component) => component.type === 'status');
-    assert.ok(
-      status.items.some((item) => item.color === 'warning'),
-      'degraded shows a warning',
+test('active time, category, 7 days and the computers, in every language', async (t) => {
+  const w = await createWorld({ config: { ...BASE_CONFIG, category: 'Work' } });
+  t.after(() => w.app.stop());
+  for (const language of ['en', 'fr', 'de', 'es']) {
+    const value = await content(w, { language });
+    checkBudget(value);
+    assert.deepEqual(
+      value.components.map((c) => c.type),
+      ['value', 'value', 'chart', 'status'],
     );
-  } finally {
-    simulateLanSession(true);
   }
-});
-
-test('the live tiles reference features the integration publishes', async () => {
-  const featureIds = new Set(
-    buildDiscoveredDevices(gladys, config).flatMap((device) =>
-      device.features.map((feature) => feature.external_id),
-    ),
-  );
-  const liveTiles = (await getContent()).components.filter((c) => c.device_feature);
-  assert.ok(liveTiles.length > 0, 'the template demonstrates a device-bound tile');
-  for (const tile of liveTiles) {
-    assert.ok(featureIds.has(tile.device_feature), `unknown feature ${tile.device_feature}`);
-  }
-});
-
-test('every button action of the content is handled and answers a short toast', async () => {
-  const buttons = (await getContent()).components.filter((c) => c.type === 'button' && c.action);
-  assert.ok(buttons.length > 0, 'the template demonstrates a widget action');
-  for (const { action } of buttons) {
-    const message = await demoStatus.action(gladys, {
-      actionKey: action.key,
-      params: action.params ?? {},
-      settings: {},
-      config,
-    });
-    assert.ok(message.en, 'the toast carries at least the mandatory `en` text');
-    assert.ok(message.en.length <= 200, 'toasts are capped at 200 characters');
-  }
-});
-
-test('an unknown widget action fails, so the user sees the error', async () => {
-  await assert.rejects(
-    demoStatus.action(gladys, { actionKey: 'unknown', params: {}, settings: {}, config }),
-    /Unknown widget action/,
+  const value = await content(w);
+  assert.equal(value.components[0].value, '3 h 20');
+  assert.equal(value.components[1].label, 'Work');
+  assert.equal(value.components[1].value, '1 h 50');
+  assert.deepEqual(value.components[2].series[0].points.at(-1), {
+    t: '2026-12-23T12:00:00.000Z',
+    v: 200,
+  });
+  assert.equal(value.components[2].series[0].points.length, 7);
+  assert.deepEqual(
+    value.components[3].items.map((item) => [item.label, item.value, item.color]),
+    [
+      ['desk-pc', 'In use · firefox', 'success'],
+      ['laptop', 'Off', 'neutral'],
+    ],
   );
 });
 
-test('refreshWidgets nudges every widget', () => {
-  const fresh = createFakeGladys();
-  refreshWidgets(fresh);
-  assert.deepEqual(fresh.fake.widgetRefreshes, Object.keys(WIDGETS));
+test('each optional block has a setting to hide it; one computer at a time', async (t) => {
+  const w = await createWorld({ config: { ...BASE_CONFIG, category: 'Work' } });
+  t.after(() => w.app.stop());
+  const value = await content(w, {
+    settings: {
+      computer: computerId(w.gladys, 'laptop').device,
+      show_category: false,
+      show_chart: false,
+      show_app: false,
+    },
+  });
+  checkBudget(value);
+  assert.deepEqual(
+    value.components.map((c) => c.type),
+    ['value', 'status'],
+  );
+  assert.equal(value.components[0].value, '1 h 30');
+  assert.equal(value.components[1].items.length, 1);
+  const desk = await content(w, {
+    settings: { computer: computerId(w.gladys).device, show_app: 'false' },
+  });
+  assert.equal(desk.components.at(-1).items[0].value, 'In use');
+});
+
+test('the name given in Gladys, and a refresh when a device is renamed', async (t) => {
+  const w = await createWorld();
+  t.after(() => w.app.stop());
+  const device = w.fake.discoveredDevices[0];
+  const before = w.fake.widgetRefreshes.length;
+  await w.fake.deviceCreated({ ...device, name: 'Office' });
+  await w.fake.deviceUpdated({ ...device, name: 'Office' });
+  assert.ok(w.fake.widgetRefreshes.length > before);
+  const value = await content(w);
+  assert.equal(value.components.at(-1).items[0].label, 'Office');
+});
+
+test('a message before the configuration, or when a server never answered', async (t) => {
+  const none = await createWorld({ config: { language: 'fr' } });
+  t.after(() => none.app.stop());
+  const value = await content(none, { language: 'fr' });
+  checkBudget(value);
+  assert.match(value.components[0].text, /Saisissez l'adresse/);
+  const server = new FakeActivityWatch();
+  server.online = false;
+  const down = await createWorld({ server });
+  t.after(() => down.app.stop());
+  assert.match((await content(down)).components[0].text, /No answer/);
+  const gone = await content(down, { settings: { computer: 'ext:x:computer:old' } });
+  assert.equal(gone.components[0].type, 'text');
 });
