@@ -5,7 +5,7 @@
 // integration through the SDK's fake Gladys with the real HTTP client:
 //
 //   AW_URL=http://<server>:5600 [AW_AUTH_URL=http://<server with [auth]>:5600] \
-//   [AW_AUTH_KEY=<its key>] TZ=Europe/Paris node scripts/live-check.mjs
+//   [AW_AUTH_KEY=<its key>] [LIVE_DATA_DIR=/data] TZ=Europe/Paris node scripts/live-check.mjs
 //
 // The server must be a throwaway one: the check writes into it.
 // -----------------------------------------------------------------------------
@@ -107,7 +107,7 @@ async function seed() {
 async function integration(config) {
   const gladys = createFakeGladys({ config });
   const app = registerHandlers(gladys, {
-    store: new Store(mkdtempSync(join(tmpdir(), 'aw-live-'))),
+    store: new Store(mkdtempSync(join(process.env.LIVE_DATA_DIR ?? tmpdir(), 'aw-live-'))),
     timers: false,
     timeZone: TZ,
   });
