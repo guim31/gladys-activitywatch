@@ -127,22 +127,69 @@ test('a server that stops answering is a computer turned off, not an error', asy
   w.server.online = false;
   w.clock.advance(MINUTE);
   await w.hub.poll();
+  assert.equal(state(w, 'presence'), 1, 'one missed answer is not a computer off');
+  assert.deepEqual(events(w), []);
+  w.clock.advance(30_000);
+  await w.hub.poll();
   assert.equal(state(w, 'presence'), 0);
   assert.equal(state(w, 'app'), 'None');
   assert.equal(state(w, 'active_today'), 110, 'today keeps its time');
   assert.equal(w.fake.connectionStatus.connected, true);
   assert.deepEqual(events(w), ['computer_away']);
+  // Active from 15:40 to the last answer of the server, 16:00.
+  assert.equal(w.fake.sceneEvents[0].data.active_minutes, 20);
   assert.equal(w.fake.sceneEvents[0].data.turned_off, true);
   const transport = () =>
     w.fake.transports.findLast((entry) => entry.device_external_id === computerId(w.gladys).device)
       .transport;
   assert.equal(transport(), 'unreachable');
 
+  // Turned on again at 16:10: a new AFK event.
   w.server.online = true;
-  await tick(w, 5 * MINUTE);
+  w.clock.time = START + 10 * MINUTE;
+  w.server.presence('desk-pc', true, w.clock.now());
+  await w.hub.poll();
   assert.equal(state(w, 'presence'), 1);
   assert.deepEqual(events(w), ['computer_away', 'computer_active']);
+  assert.equal(w.fake.sceneEvents[1].data.away_minutes, 10);
   assert.equal(transport(), 'local');
+});
+
+test('a server error other than no answer keeps the computers as they are', async (t) => {
+  const w = await world(t);
+  w.server.answer = { status: 502, body: 'Bad Gateway' };
+  for (let i = 0; i < 3; i += 1) {
+    w.clock.advance(MINUTE);
+    await w.hub.poll();
+  }
+  assert.equal(state(w, 'presence'), 1);
+  assert.deepEqual(events(w), []);
+});
+
+test('a failed query keeps the totals and the presence', async (t) => {
+  const w = await world(t, { config: { ...BASE_CONFIG, category: 'Work' } });
+  const handle = w.server.handle.bind(w.server);
+  w.server.handle = (url, options) =>
+    url.endsWith('/query/')
+      ? { status: 400, headers: {}, body: '{"message":"Regex"}' }
+      : handle(url, options);
+  await tick(w, 2 * MINUTE);
+  await tick(w, MINUTE, { active: false });
+  assert.equal(state(w, 'active_today'), 110);
+  assert.equal(state(w, 'presence'), 0);
+  assert.deepEqual(events(w), ['computer_away']);
+  assert.equal(w.fake.connectionStatus.connected, true);
+});
+
+test('a computer whose buckets are deleted leaves; the same host on two servers is stable', async (t) => {
+  const w = await world(t);
+  delete w.server.buckets['aw-watcher-afk_laptop'];
+  delete w.server.buckets['aw-watcher-window_laptop'];
+  await tick(w, MINUTE);
+  assert.deepEqual(
+    w.fake.discoveredDevices.map((device) => device.name),
+    ['desk-pc'],
+  );
 });
 
 test('a server off since the start is remembered from /data', async (t) => {
@@ -284,6 +331,13 @@ test('several servers: their computers, the same host only once', async (t) => {
     ['desk-pc', 'kitchen-pc', 'laptop'],
   );
   assert.equal(w.fake.connectionStatus.connected, true);
+  // desk-pc of the second server is idle-fresh, of the first in use and fresher:
+  // whatever the order of the answers, the first one wins, poll after poll.
+  for (let i = 0; i < 4; i += 1) {
+    await tick(w, 10_000);
+    assert.equal(w.hub.computers.get('desk-pc').serverUrl, URL_1);
+  }
+  assert.deepEqual(events(w), []);
 });
 
 test('the device added in Gladys gets its states again', async (t) => {

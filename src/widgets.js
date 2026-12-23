@@ -123,10 +123,17 @@ async function get(hub, { settings = {}, language = 'en' }) {
   }
   const weeks = computers.map((computer) => computer.week).filter(Boolean);
   if (shown(settings.show_chart) && weeks.length > 0) {
-    const days = weeks[0].map((day, index) => ({
-      date: day.date,
-      seconds: weeks.reduce((total, week) => total + (week[index]?.seconds ?? 0), 0),
-    }));
+    // Added up by date: a computer off since yesterday has a week one day behind.
+    const byDate = new Map();
+    for (const week of weeks) {
+      for (const day of week) {
+        byDate.set(day.date, (byDate.get(day.date) ?? 0) + day.seconds);
+      }
+    }
+    const days = [...byDate.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .slice(-7)
+      .map(([date, seconds]) => ({ date, seconds }));
     components.push({
       type: 'chart',
       chart_type: 'bar',

@@ -39,6 +39,7 @@ import {
   ACTION_TEXT,
   ActionFailure,
   CONNECTION_TEXT,
+  INIT_FAILED,
   REPORT_TEXT,
   STATE_TEXT,
   allLanguages,
@@ -63,6 +64,8 @@ export const HUB_TIMINGS = {
   // Watcher data older than this: the computer is off or asleep. The AFK
   // watcher writes every 5 seconds, the window watcher every second.
   staleMs: 3 * MINUTE_MS,
+  // A server silent this long is a computer off (one missed answer is not).
+  offAfterMs: 20_000,
   // Today's totals are queried this often at most (the query reads the day).
   totalsMs: MINUTE_MS,
   // The daily chart (7 days) is queried this often at most.
@@ -79,6 +82,16 @@ export const HUB_TIMINGS = {
 const CONFIG_ERRORS = new Set([ERROR_KINDS.AUTH, ERROR_KINDS.NOT_ACTIVITYWATCH]);
 
 const zeroTotals = (day) => ({ day, activeSeconds: 0, categorySeconds: 0 });
+
+/** Lexicographic comparison of two arrays of numbers. */
+const compareRanks = (a, b) => {
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      return a[i] - b[i];
+    }
+  }
+  return 0;
+};
 
 export class ActivityWatchHub {
   /**
@@ -177,23 +190,24 @@ export class ActivityWatchHub {
       }
     }
     this.servers = next;
-    // Computers of the servers that are gone leave with them.
-    for (const [hostname, computer] of this.computers) {
-      if (!next.has(computer.serverUrl)) {
-        this.computers.delete(hostname);
+    // The servers that are gone leave with their computers, here and under /data.
+    for (const url of Object.keys(this.saved.servers)) {
+      if (!next.has(url)) {
+        delete this.saved.servers[url];
       }
     }
+    this.merge([...next.values()]);
     if (
       !previous ||
       previous.category.join('>') !== config.category.join('>') ||
       previous.showTitle !== config.showTitle
     ) {
       // Another category: today's totals and the categories are read again.
-      for (const computer of this.computers.values()) {
-        computer.totalsAt = 0;
-      }
       for (const entry of this.servers.values()) {
         entry.classesAt = 0;
+        for (const computer of entry.cache.values()) {
+          computer.totalsAt = 0;
+        }
       }
     }
     // A new language or new options: the devices and their texts are published again.
@@ -217,6 +231,10 @@ export class ActivityWatchHub {
       rules: null,
       classesAt: 0,
       removed: false,
+      /** The computers of this server, by host name (its last reading). */
+      cache: new Map(),
+      /** When the server last answered. */
+      seenAt: null,
     };
   }
 
@@ -261,7 +279,12 @@ export class ActivityWatchHub {
   async read() {
     const now = this.now();
     const today = localDate(now, this.timeZone);
-    await Promise.all([...this.servers.values()].map((entry) => this.readServer(entry, now)));
+    const entries = [...this.servers.values()];
+    await Promise.all(entries.map((entry) => this.readServer(entry, now)));
+    if (entries.some((entry) => entry.removed || this.servers.get(entry.server.url) !== entry)) {
+      return; // The configuration changed during the reading: the next one counts.
+    }
+    this.merge(entries);
     for (const computer of this.computers.values()) {
       if (computer.totals.day !== today) {
         // Midnight passed and the totals could not be read yet: today starts at zero.
@@ -271,72 +294,135 @@ export class ActivityWatchHub {
     await this.publishDevices();
     await this.publishStates();
     await this.fireEvents(now);
+    // Right after the events: a restart must not announce them again.
+    this.saveState();
     await this.publishTransports();
     await this.publishConnectionStatus();
-    this.saveState();
     this.refreshWidget();
+  }
+
+  /**
+   * One view per computer from the readings of every server. The same host
+   * seen by two servers: the one with recent data wins, then the most recent
+   * AFK data, then the first server of the configuration. Never the order in
+   * which the answers arrived.
+   */
+  merge(entries) {
+    const merged = new Map();
+    entries.forEach((entry, order) => {
+      for (const computer of entry.cache.values()) {
+        const rank = [computer.presence.stale ? 0 : 1, computer.seenAt ?? 0, -order];
+        const best = merged.get(computer.hostname);
+        if (!best || compareRanks(rank, best.rank) > 0) {
+          merged.set(computer.hostname, { computer, rank });
+        }
+      }
+    });
+    this.computers = new Map(
+      [...merged.entries()].map(([hostname, { computer }]) => [hostname, computer]),
+    );
+    // A computer no server reports any more (buckets deleted, server removed
+    // from the configuration) is not news when it comes back.
+    const known = new Set(Object.values(this.saved.servers).flat());
+    for (const hostname of Object.keys(this.saved.presence)) {
+      if (!known.has(hostname)) {
+        delete this.saved.presence[hostname];
+      }
+    }
   }
 
   async readServer(entry, now) {
     const { client, server } = entry;
+    let buckets;
     try {
-      const buckets = await client.buckets();
-      const found = computersOf(buckets);
-      if (this.config.category.length > 0 && now - entry.classesAt >= this.timings.classesMs) {
-        entry.rules = await this.readClasses(entry);
-        entry.classesAt = now;
-      }
-      const results = [];
-      for (const raw of found) {
-        results.push(await this.readComputer(entry, raw, now));
-      }
-      if (entry.removed || this.servers.get(server.url) !== entry) {
-        return; // The configuration changed during the reading.
-      }
-      for (const computer of results) {
-        this.computers.set(computer.hostname, computer);
-      }
-      this.saved.servers[server.url] = found.map((computer) => computer.hostname);
-      this.recovered(entry, now, found.length);
+      buckets = await client.buckets();
     } catch (err) {
-      if (entry.removed || this.servers.get(server.url) !== entry) {
-        return;
-      }
       this.failed(entry, err, now);
+      return;
     }
+    const found = computersOf(buckets);
+    if (this.config.category.length > 0 && now - entry.classesAt >= this.timings.classesMs) {
+      entry.rules = await this.readClasses(entry);
+      entry.classesAt = now;
+    }
+    const cache = new Map();
+    for (const raw of found) {
+      cache.set(raw.hostname, await this.readComputer(entry, raw, now));
+    }
+    // Computers gone from the server (buckets deleted) leave with them.
+    entry.cache = cache;
+    entry.seenAt = now;
+    this.saved.servers[server.url] = found.map((computer) => computer.hostname);
+    this.recovered(entry, now, found.length);
   }
 
   /** The categories of the server, or null when it has none (never saved, older server). */
   async readClasses(entry) {
     try {
-      return parseClasses(await entry.client.classes());
+      const rules = parseClasses(await entry.client.classes());
+      this.resolved(`classes:${entry.server.url}`);
+      return rules;
     } catch (err) {
-      if (err instanceof ActivityWatchError && err.kind === ERROR_KINDS.NOT_ACTIVITYWATCH) {
-        return null; // An aw-server without the settings endpoint.
+      if (!(err instanceof ActivityWatchError && err.kind === ERROR_KINDS.NOT_ACTIVITYWATCH)) {
+        this.problem(
+          `classes:${entry.server.url}`,
+          `${entry.server.host}: categories: ${err.message}`,
+        );
       }
-      throw err;
+      // An aw-server without the settings endpoint, or a passing failure: the last ones known.
+      return entry.rules;
+    }
+  }
+
+  /**
+   * One request of a computer: a failure keeps what was known (logged once),
+   * and never turns the whole server off.
+   */
+  async attempt(entry, what, run, fallback) {
+    try {
+      const value = await run();
+      this.resolved(`${what}:${entry.server.url}`);
+      return value;
+    } catch (err) {
+      this.problem(`${what}:${entry.server.url}`, `${entry.server.host}: ${what}: ${err.message}`);
+      return fallback;
     }
   }
 
   async readComputer(entry, raw, now) {
     const { client } = entry;
     const { staleMs } = this.timings;
-    const previous = this.computers.get(raw.hostname);
+    const previous = entry.cache.get(raw.hostname);
     const today = localDate(now, this.timeZone);
     // A watcher whose bucket has no recent data is not asked for its last event
     // (a server that does not tell the end of its buckets always is).
     const fresh = (end) => end === null || now - end <= staleMs;
-    const afkEvent = raw.afk && fresh(raw.afkEnd) ? await client.lastEvent(raw.afk) : null;
+    const failed = Symbol('failed');
+    const afkEvent =
+      raw.afk && fresh(raw.afkEnd)
+        ? await this.attempt(entry, 'afk', () => client.lastEvent(raw.afk), failed)
+        : null;
     const windowEvent =
-      raw.window && fresh(raw.windowEnd) ? await client.lastEvent(raw.window) : null;
-    const presence = afkEvent
-      ? presenceOf(afkEvent, now, staleMs)
-      : { active: false, stale: true, since: raw.afkEnd };
+      raw.window && fresh(raw.windowEnd)
+        ? await this.attempt(entry, 'window', () => client.lastEvent(raw.window), failed)
+        : null;
+    let presence;
+    if (afkEvent === failed) {
+      presence = previous?.presence ?? { active: false, stale: true, since: raw.afkEnd };
+    } else {
+      presence = afkEvent
+        ? presenceOf(afkEvent, now, staleMs)
+        : { active: false, stale: true, since: raw.afkEnd };
+    }
     const computer = {
       hostname: raw.hostname,
       serverUrl: entry.server.url,
+      seenAt: raw.afkEnd,
       presence,
-      window: windowOf(windowEvent, now, staleMs),
+      window:
+        windowEvent === failed
+          ? (previous?.window ?? { app: '', title: '' })
+          : windowOf(windowEvent, now, staleMs),
       totals: previous?.totals ?? zeroTotals(''),
       totalsAt: previous?.totalsAt ?? 0,
       week: previous?.week ?? null,
@@ -351,29 +437,47 @@ export class ActivityWatchHub {
       !previous || previous.presence.active !== presence.active || previous.totals.day !== today;
     // A computer off does not count more time: its totals are read once a day.
     const due = presence.stale
-      ? previous?.totals.day !== today
+      ? computer.totals.day !== today || computer.totalsAt === 0
       : changed || now - computer.totalsAt >= this.timings.totalsMs;
     if (due) {
       const rules = this.config.category.length > 0 ? entry.rules : null;
-      const result = await client.query(
-        [todayPeriod(now, this.timeZone)],
-        totalsQuery(raw, rules?.length ? rules : null),
+      const result = await this.attempt(
+        entry,
+        'totals',
+        () =>
+          client.query(
+            [todayPeriod(now, this.timeZone)],
+            totalsQuery(raw, rules?.length ? rules : null),
+          ),
+        null,
       );
-      computer.totals = { day: today, ...parseTotals(result, this.config.category) };
-      computer.totalsAt = now;
-      computer.categoryFound =
-        this.config.category.length > 0 ? hasCategory(rules, this.config.category) : null;
+      if (result) {
+        computer.totals = { day: today, ...parseTotals(result, this.config.category) };
+        computer.totalsAt = now;
+        computer.categoryFound =
+          this.config.category.length > 0 ? hasCategory(rules, this.config.category) : null;
+      }
     }
     if (computer.week?.at(-1)?.date !== today || now - computer.weekAt >= this.timings.weekMs) {
       const days = lastDays(now, this.timeZone);
-      const seconds = parseActive(
-        await client.query(
-          days.map((day) => day.period),
-          activeQuery(raw),
-        ),
+      const result = await this.attempt(
+        entry,
+        'week',
+        () =>
+          client.query(
+            days.map((day) => day.period),
+            activeQuery(raw),
+          ),
+        null,
       );
-      computer.week = days.map((day, index) => ({ date: day.date, seconds: seconds[index] ?? 0 }));
-      computer.weekAt = now;
+      if (result) {
+        const seconds = parseActive(result);
+        computer.week = days.map((day, index) => ({
+          date: day.date,
+          seconds: seconds[index] ?? 0,
+        }));
+        computer.weekAt = now;
+      }
     }
     return computer;
   }
@@ -409,23 +513,30 @@ export class ActivityWatchHub {
       `${entry.server.host}: ${err.message}${detail}`,
       level,
     );
+    // Only a server that does not answer is a computer off. A refused key, a
+    // proxy error… keep the last state, and the error shows in the status.
+    if (kind !== ERROR_KINDS.NETWORK) {
+      return;
+    }
+    // One missed answer (a timeout) is not a computer off yet.
+    if (entry.cache.size > 0 && now - entry.downSince < this.timings.offAfterMs) {
+      return;
+    }
     const today = localDate(now, this.timeZone);
     // Its computers (last reading, or the file under /data after a restart) turn away.
-    const known = new Set(this.saved.servers[entry.server.url] ?? []);
-    for (const computer of this.computers.values()) {
-      if (computer.serverUrl === entry.server.url) {
-        known.add(computer.hostname);
-      }
-    }
+    const known = new Set([...entry.cache.keys(), ...(this.saved.servers[entry.server.url] ?? [])]);
+    const cache = new Map();
     for (const hostname of known) {
-      const previous = this.computers.get(hostname);
-      if (previous && previous.serverUrl !== entry.server.url && !this.isDown(previous)) {
-        continue; // Seen by another server that answers.
-      }
-      this.computers.set(hostname, {
+      const previous = entry.cache.get(hostname);
+      // Off since the last answer of the server (or since its data stopped).
+      const since = previous?.presence.stale
+        ? previous.presence.since
+        : (entry.seenAt ?? previous?.seenAt ?? now);
+      cache.set(hostname, {
         hostname,
         serverUrl: entry.server.url,
-        presence: { active: false, stale: true, since: previous?.presence.since ?? null },
+        seenAt: previous?.seenAt ?? null,
+        presence: { active: false, stale: true, since },
         window: { app: '', title: '' },
         totals: previous?.totals?.day === today ? previous.totals : zeroTotals(today),
         totalsAt: previous?.totalsAt ?? 0,
@@ -434,6 +545,7 @@ export class ActivityWatchHub {
         categoryFound: previous?.categoryFound ?? null,
       });
     }
+    entry.cache = cache;
   }
 
   isDown(computer) {
@@ -506,9 +618,11 @@ export class ActivityWatchHub {
     const changed = [];
     for (const computer of this.list()) {
       const externalId = computerIds(this.gladys, computer.hostname).device;
-      const transport = this.isDown(computer)
-        ? DEVICE_TRANSPORTS.UNREACHABLE
-        : DEVICE_TRANSPORTS.LOCAL;
+      // A computer off or a server that does not answer: unreachable.
+      const transport =
+        computer.presence.stale || this.isDown(computer)
+          ? DEVICE_TRANSPORTS.UNREACHABLE
+          : DEVICE_TRANSPORTS.LOCAL;
       if (this.transports.get(externalId) !== transport) {
         changed.push({ external_id: externalId, transport });
       }
@@ -528,6 +642,9 @@ export class ActivityWatchHub {
   }
 
   connectionStatus() {
+    if (!this.config) {
+      return { connected: false, message: INIT_FAILED };
+    }
     if (!this.config.hostTyped) {
       return { connected: false, message: CONNECTION_TEXT.noHost };
     }
@@ -695,6 +812,9 @@ export class ActivityWatchHub {
    * them (any in use, the times added up). Read now first.
    */
   async activity(externalId) {
+    if (!this.config) {
+      throw new ActionFailure(INIT_FAILED);
+    }
     await this.poll();
     let computers = this.list();
     if (externalId) {
@@ -722,6 +842,9 @@ export class ActivityWatchHub {
 
   /** The "Test the connection" action: read now, report each server. */
   async testConnection() {
+    if (!this.config) {
+      throw new ActionFailure(INIT_FAILED);
+    }
     await this.poll();
     const status = this.connectionStatus();
     if (!status.connected) {

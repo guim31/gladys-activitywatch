@@ -53,11 +53,13 @@ export class FakeActivityWatch {
     };
   }
 
-  /** The watchers of `host` write `data` at `now` (a new event when the data changes). */
+  /** The watchers of `host` write `data` at `now` (a new event when the data changes or after a gap). */
   write(host, kind, data, now) {
     const id = `aw-watcher-${kind}_${host}`;
     const last = this.events[id];
-    const same = last && JSON.stringify(last.data) === JSON.stringify(data);
+    // As the server merges heartbeats: same data, within the pulse time.
+    const end = last ? Date.parse(last.timestamp) + last.duration * 1000 : 0;
+    const same = last && JSON.stringify(last.data) === JSON.stringify(data) && now - end <= 10_000;
     if (same) {
       last.duration = (now - Date.parse(last.timestamp)) / 1000;
     } else {

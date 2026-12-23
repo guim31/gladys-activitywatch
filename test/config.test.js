@@ -66,3 +66,12 @@ test('defaults and normalization', () => {
   assert.equal(config.language, 'es');
   assert.equal(normalizeConfig({ poll_interval: '5', language: 'it' }).pollIntervalMs, 30_000);
 });
+
+test('host names and categories as external ids: lossless, or with a hash', async () => {
+  const { slug } = await import('../src/devices.js');
+  assert.equal(slug('desk-pc'), 'desk-pc');
+  assert.equal(slug('Desk-PC.local'), 'desk-pc.local', 'the case alone is not a loss');
+  assert.match(slug('Bureau de Zoé'), /^bureau-de-zo-[0-9a-f]{8}$/);
+  assert.notEqual(slug('Зоя'), slug('Иван'));
+  assert.match(slug('Зоя'), /^[0-9a-f]{8}$/);
+});

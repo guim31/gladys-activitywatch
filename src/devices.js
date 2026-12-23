@@ -26,6 +26,7 @@ import {
   DEVICE_FEATURE_TYPES,
   DEVICE_FEATURE_UNITS,
 } from '@gladysassistant/integration-sdk';
+import { createHash } from 'node:crypto';
 import { minutes } from './aw/model.js';
 import { NONE, pick } from './texts.js';
 
@@ -75,13 +76,24 @@ export const NAMES = {
 
 const MAX_TEXT = 255;
 
-/** Characters external ids allow. */
-export const slug = (value) =>
-  String(value)
+/**
+ * Characters external ids allow. A name that loses more than its case (accents,
+ * other scripts, spaces) gets a short hash of the original, so that two such
+ * names never share an id.
+ */
+export function slug(value) {
+  const raw = String(value);
+  const base = raw
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 64) || 'unnamed';
+    .slice(0, 48);
+  if (base && base === raw.toLowerCase()) {
+    return base;
+  }
+  const hash = createHash('sha1').update(raw).digest('hex').slice(0, 8);
+  return base ? `${base}-${hash}` : hash;
+}
 
 export const computerIds = (gladys, hostname) => gladys.externalIds(COMPUTER_TYPE, slug(hostname));
 
@@ -91,8 +103,7 @@ const categoryLabel = (path) => {
   return text.length > 18 ? `${text.slice(0, 17).trimEnd()}…` : text;
 };
 
-export const categoryKey = (path) =>
-  `${FEATURE_KEYS.CATEGORY_PREFIX}${slug(path.join('-')).slice(0, 40)}`;
+export const categoryKey = (path) => `${FEATURE_KEYS.CATEGORY_PREFIX}${slug(path.join('-'))}`;
 
 const presenceFeature = {
   key: FEATURE_KEYS.PRESENCE,

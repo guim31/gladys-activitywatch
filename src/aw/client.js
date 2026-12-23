@@ -14,6 +14,8 @@
 
 import { httpRequest } from './http.js';
 
+const QUERY_TIMEOUT_MS = 30_000;
+
 export const ERROR_KINDS = Object.freeze({
   AUTH: 'auth',
   NOT_ACTIVITYWATCH: 'not_activitywatch',
@@ -60,14 +62,14 @@ export class ActivityWatchClient {
     this.timeoutMs = timeoutMs;
   }
 
-  async call(path, { method = 'GET', json } = {}) {
+  async call(path, { method = 'GET', json, timeoutMs = this.timeoutMs } = {}) {
     let response;
     try {
       response = await this.request(`${this.api}${path}`, {
         method,
         json,
         headers: this.headers,
-        timeoutMs: this.timeoutMs,
+        timeoutMs,
       });
     } catch (err) {
       throw new ActivityWatchError(ERROR_KINDS.NETWORK, err.code ? `${err.code}` : err.message);
@@ -124,9 +126,11 @@ export class ActivityWatchClient {
    * (`start/end`, ISO 8601). One result per period.
    */
   async query(timeperiods, lines) {
+    // A query reads a day (or a week) of events: time for a big database.
     const json = await this.call('/query/', {
       method: 'POST',
       json: { timeperiods, query: lines },
+      timeoutMs: QUERY_TIMEOUT_MS,
     });
     if (!Array.isArray(json)) {
       throw new ActivityWatchError(ERROR_KINDS.NOT_ACTIVITYWATCH, 'The query answer is not a list');
