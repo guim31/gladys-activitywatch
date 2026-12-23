@@ -155,15 +155,19 @@ test('a server that stops answering is a computer turned off, not an error', asy
   assert.equal(transport(), 'local');
 });
 
-test('a server error other than no answer keeps the computers as they are', async (t) => {
+test('a server error other than no answer keeps the computers a while, then away', async (t) => {
   const w = await world(t);
   w.server.answer = { status: 502, body: 'Bad Gateway' };
-  for (let i = 0; i < 3; i += 1) {
+  for (let i = 0; i < 2; i += 1) {
     w.clock.advance(MINUTE);
     await w.hub.poll();
   }
   assert.equal(state(w, 'presence'), 1);
   assert.deepEqual(events(w), []);
+  w.clock.advance(2 * MINUTE);
+  await w.hub.poll();
+  assert.equal(state(w, 'presence'), 0, 'no fresh data for more than 3 minutes');
+  assert.deepEqual(events(w), ['computer_away']);
 });
 
 test('a failed query keeps the totals and the presence', async (t) => {
@@ -173,7 +177,12 @@ test('a failed query keeps the totals and the presence', async (t) => {
     url.endsWith('/query/')
       ? { status: 400, headers: {}, body: '{"message":"Regex"}' }
       : handle(url, options);
+  const queries = () => w.server.requests.filter((r) => r.path === '/api/0/query/').length;
   await tick(w, 2 * MINUTE);
+  const after = queries();
+  await tick(w, MINUTE);
+  await tick(w, MINUTE);
+  assert.equal(queries(), after, 'a failed query waits before it is tried again');
   await tick(w, MINUTE, { active: false });
   assert.equal(state(w, 'active_today'), 110);
   assert.equal(state(w, 'presence'), 0);

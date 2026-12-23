@@ -91,7 +91,7 @@ export function slug(value) {
   if (base && base === raw.toLowerCase()) {
     return base;
   }
-  const hash = createHash('sha1').update(raw).digest('hex').slice(0, 8);
+  const hash = createHash('sha1').update(raw.toLowerCase()).digest('hex').slice(0, 8);
   return base ? `${base}-${hash}` : hash;
 }
 

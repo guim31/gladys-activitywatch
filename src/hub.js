@@ -66,6 +66,8 @@ export const HUB_TIMINGS = {
   staleMs: 3 * MINUTE_MS,
   // A server silent this long is a computer off (one missed answer is not).
   offAfterMs: 20_000,
+  // A query that failed is tried again this long after.
+  retryQueryMs: 5 * MINUTE_MS,
   // Today's totals are queried this often at most (the query reads the day).
   totalsMs: MINUTE_MS,
   // The daily chart (7 days) is queried this often at most.
@@ -180,8 +182,18 @@ export class ActivityWatchHub {
     const sameAccess = previous && previous.apiKey === config.apiKey;
     const next = new Map();
     for (const server of config.servers) {
-      const known = sameAccess ? this.servers.get(server.url) : null;
-      next.set(server.url, known ?? this.newServer(server));
+      const old = this.servers.get(server.url);
+      if (old && sameAccess) {
+        next.set(server.url, old);
+        continue;
+      }
+      const entry = this.newServer(server);
+      // Another key: the computers known stay shown until the next reading.
+      if (old) {
+        entry.cache = old.cache;
+        entry.seenAt = old.seenAt;
+      }
+      next.set(server.url, entry);
     }
     for (const [url, entry] of this.servers) {
       if (!next.has(url)) {
@@ -337,7 +349,9 @@ export class ActivityWatchHub {
     try {
       buckets = await client.buckets();
     } catch (err) {
-      this.failed(entry, err, now);
+      if (!entry.removed) {
+        this.failed(entry, err, now);
+      }
       return;
     }
     const found = computersOf(buckets);
@@ -345,10 +359,9 @@ export class ActivityWatchHub {
       entry.rules = await this.readClasses(entry);
       entry.classesAt = now;
     }
-    const cache = new Map();
-    for (const raw of found) {
-      cache.set(raw.hostname, await this.readComputer(entry, raw, now));
-    }
+    // The computers of a server in parallel: a slow query of one never delays another.
+    const read = await Promise.all(found.map((raw) => this.readComputer(entry, raw, now)));
+    const cache = new Map(read.map((computer) => [computer.hostname, computer]));
     // Computers gone from the server (buckets deleted) leave with them.
     entry.cache = cache;
     entry.seenAt = now;
@@ -407,8 +420,14 @@ export class ActivityWatchHub {
         ? await this.attempt(entry, 'window', () => client.lastEvent(raw.window), failed)
         : null;
     let presence;
+    let afkFailedSince = null;
     if (afkEvent === failed) {
-      presence = previous?.presence ?? { active: false, stale: true, since: raw.afkEnd };
+      afkFailedSince = previous?.afkFailedSince ?? now;
+      // The last presence for a while, then away; unknown at a first reading (no event).
+      presence =
+        previous && now - afkFailedSince < staleMs
+          ? previous.presence
+          : { active: false, stale: true, since: raw.afkEnd, unknown: !previous };
     } else {
       presence = afkEvent
         ? presenceOf(afkEvent, now, staleMs)
@@ -419,6 +438,7 @@ export class ActivityWatchHub {
       serverUrl: entry.server.url,
       seenAt: raw.afkEnd,
       presence,
+      afkFailedSince,
       window:
         windowEvent === failed
           ? (previous?.window ?? { app: '', title: '' })
@@ -427,6 +447,9 @@ export class ActivityWatchHub {
       totalsAt: previous?.totalsAt ?? 0,
       week: previous?.week ?? null,
       weekAt: previous?.weekAt ?? 0,
+      // A failed query is tried again after `retryQueryMs`, not at every reading.
+      totalsFailedAt: previous?.totalsFailedAt ?? null,
+      weekFailedAt: previous?.weekFailedAt ?? null,
       categoryFound: previous?.categoryFound ?? null,
     };
     if (!raw.afk) {
@@ -436,10 +459,12 @@ export class ActivityWatchHub {
     const changed =
       !previous || previous.presence.active !== presence.active || previous.totals.day !== today;
     // A computer off does not count more time: its totals are read once a day.
+    const backingOff = (failedAt) =>
+      failedAt !== null && now - failedAt < this.timings.retryQueryMs;
     const due = presence.stale
       ? computer.totals.day !== today || computer.totalsAt === 0
       : changed || now - computer.totalsAt >= this.timings.totalsMs;
-    if (due) {
+    if (due && !backingOff(computer.totalsFailedAt)) {
       const rules = this.config.category.length > 0 ? entry.rules : null;
       const result = await this.attempt(
         entry,
@@ -451,6 +476,7 @@ export class ActivityWatchHub {
           ),
         null,
       );
+      computer.totalsFailedAt = result ? null : now;
       if (result) {
         computer.totals = { day: today, ...parseTotals(result, this.config.category) };
         computer.totalsAt = now;
@@ -458,7 +484,10 @@ export class ActivityWatchHub {
           this.config.category.length > 0 ? hasCategory(rules, this.config.category) : null;
       }
     }
-    if (computer.week?.at(-1)?.date !== today || now - computer.weekAt >= this.timings.weekMs) {
+    if (
+      (computer.week?.at(-1)?.date !== today || now - computer.weekAt >= this.timings.weekMs) &&
+      !backingOff(computer.weekFailedAt)
+    ) {
       const days = lastDays(now, this.timeZone);
       const result = await this.attempt(
         entry,
@@ -470,6 +499,7 @@ export class ActivityWatchHub {
           ),
         null,
       );
+      computer.weekFailedAt = result ? null : now;
       if (result) {
         const seconds = parseActive(result);
         computer.week = days.map((day, index) => ({
@@ -513,13 +543,11 @@ export class ActivityWatchHub {
       `${entry.server.host}: ${err.message}${detail}`,
       level,
     );
-    // Only a server that does not answer is a computer off. A refused key, a
-    // proxy error… keep the last state, and the error shows in the status.
-    if (kind !== ERROR_KINDS.NETWORK) {
-      return;
-    }
-    // One missed answer (a timeout) is not a computer off yet.
-    if (entry.cache.size > 0 && now - entry.downSince < this.timings.offAfterMs) {
+    // A server that does not answer is a computer off, after one missed answer
+    // (a timeout). Another error (refused key, proxy error) keeps the last state
+    // while the data is recent; past that, the computers are away too.
+    const grace = kind === ERROR_KINDS.NETWORK ? this.timings.offAfterMs : this.timings.staleMs;
+    if (entry.cache.size > 0 && now - entry.downSince < grace) {
       return;
     }
     const today = localDate(now, this.timeZone);
@@ -533,6 +561,7 @@ export class ActivityWatchHub {
         ? previous.presence.since
         : (entry.seenAt ?? previous?.seenAt ?? now);
       cache.set(hostname, {
+        ...previous,
         hostname,
         serverUrl: entry.server.url,
         seenAt: previous?.seenAt ?? null,
@@ -727,7 +756,10 @@ export class ActivityWatchHub {
     const presence = this.saved.presence;
     for (const computer of this.list()) {
       const { hostname } = computer;
-      const { active, since } = computer.presence;
+      const { active, since, unknown } = computer.presence;
+      if (unknown) {
+        continue; // Not read yet: neither news nor a reference.
+      }
       const saved = presence[hostname];
       if (!saved || typeof saved.active !== 'boolean') {
         // First reading of this computer: what is already there is not news.
